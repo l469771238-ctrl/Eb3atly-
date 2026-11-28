@@ -323,3 +323,88 @@ test('a folder can be exported as a ZIP with only its recordings', async () => {
   assert.deepEqual(app.errors, []);
   app.w.close();
 });
+
+const treeMeta = () => ({
+  folders: [{ id: 'f1', name: 'شغل', parentId: null }, { id: 'f2', name: 'بيت', parentId: null }, { id: 'f3', name: 'مشاريع', parentId: 'f1' }],
+  recs: [
+    { id: 'a1', name: 'اجتماع', folderId: 'f1', dur: 2, order: 1, date: new Date().toISOString(), ext: '.webm', markers: [{ id: 'm', t: 1, name: 'x' }] },
+    { id: 'a2', name: 'ملاحظات', folderId: 'f1', dur: 3, order: 2, date: new Date().toISOString(), ext: '.webm', markers: [] },
+    { id: 'b1', name: 'مشروع أ', folderId: 'f3', dur: 2, order: 3, date: new Date().toISOString(), ext: '.webm', markers: [] },
+    { id: 'c1', name: 'وصفة', folderId: 'f2', dur: 2, order: 4, date: new Date().toISOString(), ext: '.webm', markers: [] },
+  ],
+});
+const treeBlobs = { a1: new Uint8Array([1, 2]), a2: new Uint8Array([3]), b1: new Uint8Array([4]), c1: new Uint8Array([5]) };
+
+test('a folder can contain folders, and the folder view walks down and back up', async () => {
+  const app = await boot({ meta: treeMeta(), blobs: treeBlobs });
+  const d = app.w.document;
+  app.$('#tFiles').click(); await sleep(30);
+  assert.equal(d.querySelectorAll('#folList .fbtn:not(.add)').length, 2, 'top level shows only top folders');
+  d.querySelectorAll('#folList .fbtn')[0].click(); await sleep(30); // شغل
+  assert.equal(d.querySelectorAll('#subF .fbtn').length, 1, 'sub-folder is shown inside');
+  assert.equal(d.querySelectorAll('#list .rec').length, 2, 'only direct recordings here');
+  d.querySelector('#subF .fbtn').click(); await sleep(30); // مشاريع
+  assert.equal(app.$('#fvTitle').textContent, 'شغل › مشاريع');
+  assert.equal(d.querySelectorAll('#list .rec').length, 1);
+  app.$('#vBack').click(); await sleep(30);
+  assert.equal(app.$('#fvTitle').textContent, 'شغل', 'back goes up one level');
+  app.$('#vBack').click(); await sleep(30);
+  assert.equal(app.w.document.querySelector('#files').classList.contains('hidden'), false, 'then back to files');
+  assert.deepEqual(app.errors, []);
+  app.w.close();
+});
+
+test('two recordings merge into one, in the chosen order, and markers move with them', async () => {
+  const app = await boot({ meta: treeMeta(), blobs: treeBlobs });
+  const d = app.w.document;
+  app.$('#tFiles').click(); await sleep(30);
+  d.querySelectorAll('#folList .fbtn')[0].click(); await sleep(30);
+  d.querySelectorAll('#list .rec .more')[1].click(); await sleep(20); // اجتماع (a1)
+  d.querySelector('#o8').click(); await sleep(20);
+  [...d.querySelectorAll('#ml button')].find(b => b.textContent.includes('ملاحظات')).click(); await sleep(20);
+  d.querySelector('#m2').click(); await sleep(50); // ملاحظات first, then اجتماع
+  const recs = app.meta().recs;
+  assert.equal(recs.length, 3, 'one recording fewer');
+  assert.equal(recs.find(r => r.id === 'a1'), undefined);
+  const merged = recs.find(r => r.id === 'a2');
+  assert.equal(merged.name, 'ملاحظات');
+  assert.deepEqual(merged.parts.map(p => p.key), ['a2', 'a1']);
+  assert.equal(merged.dur, 5);
+  assert.equal(recs.find(r => r.id === 'b1') !== undefined, true);
+  assert.deepEqual(app.errors, []);
+  app.w.close();
+});
+
+test('deleting a folder moves its recordings to the parent and keeps its sub-folders', async () => {
+  const app = await boot({ meta: treeMeta(), blobs: treeBlobs });
+  const d = app.w.document;
+  app.$('#tFiles').click(); await sleep(30);
+  d.querySelectorAll('#folList .fbtn')[0].click(); await sleep(30); // شغل (top level, so recordings go to بيت)
+  app.$('#fvMore').click(); await sleep(20);
+  d.querySelector('#o2').click(); await sleep(20);
+  d.querySelector('#mo').click(); await sleep(50);
+  const m = app.meta();
+  assert.deepEqual(m.folders.map(f => f.id).sort(), ['f2', 'f3']);
+  assert.equal(m.folders.find(f => f.id === 'f3').parentId, null, 'sub-folder moved up to the top');
+  assert.equal(m.recs.find(r => r.id === 'a1').folderId, 'f2');
+  assert.equal(m.recs.find(r => r.id === 'b1').folderId, 'f3');
+  assert.deepEqual(app.errors, []);
+  app.w.close();
+});
+
+test('a folder ZIP includes the recordings of its sub-folders', async () => {
+  const { readZipIndex } = await import('../src/zip.js');
+  const app = await boot({ meta: treeMeta(), blobs: treeBlobs });
+  let captured = null;
+  app.w.URL.createObjectURL = b => { captured = b; return 'blob:x'; };
+  app.$('#tFiles').click(); await sleep(30);
+  app.w.document.querySelectorAll('#folList .fbtn')[0].click(); await sleep(30);
+  app.$('#fvMore').click(); await sleep(20);
+  app.w.document.querySelector('#o4').click(); await sleep(150);
+  assert.ok(captured, 'a zip was produced');
+  const idx = await readZipIndex(captured);
+  assert.deepEqual(Object.keys(idx).filter(n => n.startsWith('audio/')).length, 3, 'a1, a2 and b1');
+  const manifest = JSON.parse(new TextDecoder().decode(new Uint8Array(await captured.slice(idx['manifest.json'].start, idx['manifest.json'].start + idx['manifest.json'].size).arrayBuffer())));
+  assert.deepEqual(manifest.folders.map(f => [f.name, f.parentId]), [['شغل', null], ['مشاريع', 'f1']]);
+  app.w.close();
+});

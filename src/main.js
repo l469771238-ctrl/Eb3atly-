@@ -22,6 +22,7 @@ const ICON = {
   del:'<path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6zM19 4h-3.5l-1-1h-5l-1 1H5v2h14z"/>',
   mic:'<path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12z"/>',
   up:'<path d="M7.4 14.6 12 10l4.6 4.6 1.4-1.4L12 7.2l-6 6z"/>',
+  merge:'<path d="M7 4h2v5l3 3 3-3V4h2v5.5l-5 5-5-5zM11 14h2v6h-2z"/>',
   down:'<path d="M16.6 9.4 12 14l-4.6-4.6L6 10.8l6 6 6-6z"/>'
 };
 const ico = k => `<svg viewBox="0 0 24 24">${ICON[k]}</svg>`;
@@ -35,6 +36,20 @@ const BACKUP_TYPE = 'application/zip';
  * rec.dur / rec.size / rec.ext are derived from the parts (syncRec).
  */
 const nid = () => 'i' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
+// Every folder has a parentId (null = top level). Missing parents and loops are cut, so the folder becomes top-level.
+function fixTree() {
+  const ids = new Set(state.folders.map(f => f.id));
+  for (const f of state.folders) if (!ids.has(f.parentId) || f.parentId === f.id) f.parentId = null;
+  for (const f of state.folders) {
+    const seen = new Set([f.id]);
+    let p = f.parentId;
+    while (p) {
+      if (seen.has(p)) { f.parentId = null; break }
+      seen.add(p);
+      p = (state.folders.find(x => x.id === p) || {}).parentId || null;
+    }
+  }
+}
 let ready = false; // nothing is written to storage until the saved state has been loaded
 function syncRec(r) {
   r.dur = r.parts.reduce((a, p) => a + (p.dur || 0), 0);
@@ -69,6 +84,7 @@ async function hydrate() {
     if (!['m4a-mid', 'm4a-high'].includes(state.quality)) state.quality = 'm4a-high'; // old "WAV" option is gone
   }
   if (!state.folders.length) state.folders = [{ id: nid(), name: 'عام' }];
+  fixTree();
   if (meta) {
     // Only metadata is loaded here. Audio is read from IndexedDB when a recording is played or shared.
     // A real read error throws and stops loading, so nothing gets dropped or overwritten.
@@ -103,7 +119,7 @@ async function hydrate() {
   }
   ready = true;
 }
-const state = { folders: [{ id: 'f1', name: 'عام' }, { id: 'f2', name: 'شغل' }, { id: 'f3', name: 'أفكار' }], recs: [], cur: null, screen: 'home', q: '', playing: null, lastFolder: null, quality: 'm4a-high', denoise: true, lastBackup: null };
+const state = { folders: [{ id: 'f1', name: 'عام', parentId: null }, { id: 'f2', name: 'شغل', parentId: null }, { id: 'f3', name: 'أفكار', parentId: null }], recs: [], cur: null, screen: 'home', q: '', playing: null, lastFolder: null, quality: 'm4a-high', denoise: true, lastBackup: null };
 
 /* ---------- helpers ---------- */
 const fmt = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') };
@@ -115,6 +131,20 @@ const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).
 const count = id => state.recs.filter(r => r.folderId === id).length;
 const countTxt = n => n === 0 ? 'فاضي' : n === 1 ? 'تسجيل واحد' : n === 2 ? 'تسجيلان' : n + ' تسجيلات';
 const findRec = id => state.recs.find(x => x.id === id);
+const childrenOf = id => state.folders.filter(f => (f.parentId || null) === (id || null));
+// e.g. "شغل › مشاريع"
+function folderPath(id) {
+  const parts = []; let f = state.folders.find(x => x.id === id);
+  for (let g = 0; f && g < 50; g++) { parts.unshift(f.name); f = state.folders.find(x => x.id === f.parentId) }
+  return parts.join(' › ') || 'بدون فولدر';
+}
+// ids of a folder and every folder inside it
+function subtreeIds(id) {
+  const out = new Set();
+  const walk = x => { out.add(x); childrenOf(x).forEach(c => walk(c.id)) };
+  walk(id); return out;
+}
+const countTree = id => { const s = subtreeIds(id); return state.recs.filter(r => s.has(r.folderId)).length };
 
 /* ---------- navigation ---------- */
 const SCREENS = ['home', 'recpage', 'files', 'fview', 'settings'];
@@ -127,20 +157,24 @@ function render() {
   if (state.screen === 'settings') renderSettings();
   if (state.screen === 'fview') renderList();
 }
-function renderFolders() {
-  const el = $('#folList'); el.innerHTML = '';
-  state.folders.forEach((f, i) => {
-    const [c1, c2] = PAIRS[i % PAIRS.length], n = count(f.id);
+function renderFolders() { folderCards(null, $('#folList'), true) }
+function folderCards(parentId, el, addBtn) {
+  el.innerHTML = '';
+  childrenOf(parentId).forEach((f, i) => {
+    const [c1, c2] = PAIRS[i % PAIRS.length], n = countTree(f.id), kids = childrenOf(f.id).length;
     const b = document.createElement('button'); b.className = 'fbtn'; b.style.setProperty('--c1', c1); b.style.setProperty('--c2', c2);
-    b.innerHTML = `<span class="fi">${ico('folder')}</span><span class="ft"><div class="fn"></div><div class="fc">${countTxt(n)}</div></span><span class="fb">${n}</span>`;
+    b.innerHTML = `<span class="fi">${ico('folder')}</span><span class="ft"><div class="fn"></div><div class="fc">${kids ? kids + ' فولدر · ' : ''}${countTxt(n)}</div></span><span class="fb">${n}</span>`;
     b.querySelector('.fn').textContent = f.name; b.onclick = () => openFolder(f.id); el.appendChild(b);
   });
-  const a = document.createElement('button'); a.className = 'fbtn add'; a.textContent = '+ فولدر جديد'; a.onclick = newFolder; el.appendChild(a);
+  if (addBtn) { const a = document.createElement('button'); a.className = 'fbtn add'; a.textContent = '+ فولدر جديد'; a.onclick = newFolder; el.appendChild(a) }
 }
 function openFolder(id) { state.cur = id; state.q = ''; $('#q').value = ''; show('fview') }
 function renderList() {
   const el = $('#list'); el.innerHTML = '';
-  $('#fvTitle').textContent = folderName(state.cur);
+  $('#fvTitle').textContent = folderPath(state.cur);
+  const sub = $('#subF');
+  sub.classList.toggle('hidden', !!state.q || !childrenOf(state.cur).length);
+  folderCards(state.cur, sub, false);
   // Manual order: higher "order" is higher in the list. New recordings get the newest value, so they start at the top.
   const items = state.recs.filter(r => r.folderId === state.cur && r.name.toLowerCase().includes(state.q.toLowerCase())).sort((a, b) => b.order - a.order);
   if (!items.length) { el.innerHTML = `<div class="empty"><strong>مفيش تسجيلات هنا</strong>سجّل من الشاشة الرئيسية واختار الفولدر ده وقت الحفظ، أو استورد ملف من الجهاز من خيارات الفولدر.</div>`; return }
@@ -158,7 +192,12 @@ function renderList() {
 $('#tRec').onclick = () => { contTarget = null; setRecUI(false); show('recpage') };
 $('#tFiles').onclick = () => show('files');
 $('#fBack').onclick = () => show('home');
-$('#vBack').onclick = () => show('files');
+$('#vBack').onclick = goUp;
+// From a folder inside another folder, go up one level; from a top-level folder, go to the files list.
+function goUp() {
+  const f = state.folders.find(x => x.id === state.cur);
+  if (f && f.parentId) openFolder(f.parentId); else show('files');
+}
 $('#rBack').onclick = () => { if (busy) { toast('أنهِ التسجيل أو الغيه الأول'); return } contTarget = null; show('home') };
 $('#fvMore').onclick = () => folderOptions();
 $('#q').oninput = e => { state.q = e.target.value.trim(); renderList() };
@@ -181,33 +220,53 @@ function dropRecAudio(r) { revokeUrl(r); deleteBlobs(r.parts.map(p => p.key)).ca
 
 function folderOptions() {
   const f = state.folders.find(x => x.id === state.cur); if (!f) return;
-  openModal(`<h3></h3><button class="opt" id="o4">${ico('dl')}تصدير الفولدر كملف ZIP (كل تسجيلاته)</button><button class="opt" id="o3">${ico('dl')}استيراد ملف صوتي من الجهاز</button><button class="opt" id="o1">${ico('edit')}إعادة تسمية الفولدر</button><button class="opt danger" id="o2">${ico('del')}حذف الفولدر</button>`);
+  openModal(`<h3></h3><button class="opt" id="o4">${ico('dl')}تصدير الفولدر كملف ZIP (كل تسجيلاته)</button><button class="opt" id="o3">${ico('dl')}استيراد ملف صوتي من الجهاز</button><button class="opt" id="o8">${ico('folder')}إضافة فولدر جوه الفولدر ده</button><button class="opt" id="o9">${ico('folder')}نقل الفولدر لمكان تاني</button><button class="opt" id="o1">${ico('edit')}إعادة تسمية الفولدر</button><button class="opt danger" id="o2">${ico('del')}حذف الفولدر</button>`);
   $('#modal h3').textContent = f.name;
   $('#o4').onclick = () => { closeModal(); exportFolder(f.id) };
   $('#o3').onclick = () => { closeModal(); pickAudio(f.id) };
+  $('#o8').onclick = () => { closeModal(); askText('فولدر جوه «' + f.name + '»', '', v => { state.folders.push({ id: nid(), name: v, parentId: f.id }); render(); toast('اتعمل الفولدر «' + v + '»') }) };
+  $('#o9').onclick = () => { closeModal(); moveFolder(f.id) };
   $('#o1').onclick = () => { closeModal(); askText('اسم الفولدر', f.name, v => { f.name = v; render() }) };
   $('#o2').onclick = () => {
-    if (state.folders.length < 2) { closeModal(); toast('لازم يفضل فولدر واحد على الأقل'); return }
-    const n = count(f.id), base = state.folders.find(x => x.id !== f.id);
-    const msg = !n ? 'الفولدر فاضي.' : base ? `فيه ${n} تسجيل، هيتنقلوا لفولدر «${base.name}».` : `فيه ${n} تسجيل وهيتحذفوا معاه.`;
+    // Recordings directly in this folder go to its parent (or to a top-level folder). Sub-folders move up one level.
+    const outside = state.folders.filter(x => !subtreeIds(f.id).has(x.id));
+    if (!outside.length) { closeModal(); toast('لازم يفضل فولدر واحد على الأقل'); return }
+    const base = f.parentId ? state.folders.find(x => x.id === f.parentId) : (outside.find(x => !x.parentId) || outside[0]);
+    const n = count(f.id), kids = childrenOf(f.id).length;
+    const msg = (n ? `فيه ${n} تسجيل هيتنقلوا لفولدر «${base.name}».` : 'الفولدر ما فيهوش تسجيلات مباشرة.') +
+      (kids ? ` والـ${kids} فولدر اللي جوّاه هيفضلوا موجودين.` : '');
     openModal(`<h3></h3><p style="color:var(--muted);line-height:1.8">${msg}</p><div class="m-actions"><button id="mc">إلغاء</button><button class="danger" id="mo">حذف الفولدر</button></div>`);
     $('#modal h3').textContent = 'حذف «' + f.name + '»؟';
     $('#mc').onclick = closeModal;
     $('#mo').onclick = () => {
-      state.recs = state.recs.filter(r => {
-        if (r.folderId !== f.id) return true;
-        if (base) { r.folderId = base.id; return true }
-        dropRecAudio(r); return false;
-      });
-      state.folders = state.folders.filter(x => x.id !== f.id); closeModal(); show('files');
+      state.recs.forEach(r => { if (r.folderId === f.id) r.folderId = base.id });
+      state.folders.forEach(x => { if (x.parentId === f.id) x.parentId = f.parentId || null });
+      state.folders = state.folders.filter(x => x.id !== f.id);
+      state.cur = f.parentId || null; closeModal(); show(state.cur ? 'fview' : 'files');
     };
   };
 }
+// Pick a new place for a folder (top level or inside another folder). A folder can't go inside itself.
+function moveFolder(id) {
+  const f = state.folders.find(x => x.id === id); if (!f) return;
+  const banned = subtreeIds(id);
+  openModal(`<h3></h3><div id="fl"></div>`);
+  $('#modal h3').textContent = 'نقل «' + f.name + '» إلى';
+  const add = (label, pid) => {
+    const b = document.createElement('button'); b.className = 'opt'; b.innerHTML = ico('folder') + '<span></span>' + ((f.parentId || null) === pid ? '<span style="margin-right:auto;color:var(--g)">✓</span>' : '');
+    b.querySelector('span').textContent = label;
+    b.onclick = () => { f.parentId = pid; closeModal(); render(); toast('اتنقل «' + f.name + '»') };
+    $('#fl').appendChild(b);
+  };
+  add('الرئيسية (فولدر عادي)', null);
+  state.folders.filter(x => !banned.has(x.id)).forEach(x => add(folderPath(x.id), x.id));
+}
 function recOptions(id) {
   const r = findRec(id); if (!r) return;
-  openModal(`<h3></h3><button class="opt" id="o5">${ico('mic')}كمّل التسجيل ده (إضافة على الآخر)</button><button class="opt" id="o6">${ico('up')}تحريك لفوق</button><button class="opt" id="o7">${ico('down')}تحريك لتحت</button><button class="opt" id="o1">${ico('edit')}إعادة تسمية</button><button class="opt" id="o2">${ico('folder')}نقل إلى فولدر</button><button class="opt" id="o3">${ico('dl')}حفظ / مشاركة الملف</button><button class="opt danger" id="o4">${ico('del')}حذف التسجيل</button>`);
+  openModal(`<h3></h3><button class="opt" id="o5">${ico('mic')}كمّل التسجيل ده (إضافة على الآخر)</button><button class="opt" id="o8">${ico('merge')}دمج مع تسجيل تاني</button><button class="opt" id="o6">${ico('up')}تحريك لفوق</button><button class="opt" id="o7">${ico('down')}تحريك لتحت</button><button class="opt" id="o1">${ico('edit')}إعادة تسمية</button><button class="opt" id="o2">${ico('folder')}نقل إلى فولدر</button><button class="opt" id="o3">${ico('dl')}حفظ / مشاركة الملف</button><button class="opt danger" id="o4">${ico('del')}حذف التسجيل</button>`);
   $('#modal h3').textContent = r.name;
   $('#o5').onclick = () => { closeModal(); startContinue(id) };
+  $('#o8').onclick = () => { closeModal(); mergePick(id) };
   $('#o6').onclick = () => { closeModal(); moveOrder(id, -1) };
   $('#o7').onclick = () => { closeModal(); moveOrder(id, 1) };
   $('#o1').onclick = () => { closeModal(); askText('اسم التسجيل', r.name, v => { r.name = v; render(); if (state.playing === id) $('#pTitle').textContent = v }) };
@@ -219,6 +278,45 @@ function recOptions(id) {
     $('#mo').onclick = () => { if (state.playing === id) closePlayer(); dropRecAudio(r); state.recs = state.recs.filter(x => x.id !== id); closeModal(); render(); toast('اتحذف') };
   };
 }
+// Merging: pick the other recording, then choose which one plays first. Audio parts are kept, not copied.
+function mergePick(id) {
+  const a = findRec(id); if (!a) return;
+  const others = state.recs.filter(x => x.id !== id).sort((x, y) => folderName(x.folderId).localeCompare(folderName(y.folderId)) || (y.order - x.order));
+  if (!others.length) { toast('مفيش تسجيل تاني تدمجه'); return }
+  openModal(`<h3></h3><p style="color:var(--muted)">اختار التسجيل اللي هيتدمج مع «${''}»</p><div id="ml" style="max-height:50vh;overflow-y:auto"></div><div class="m-actions"><button id="mc">إلغاء</button></div>`);
+  $('#modal h3').textContent = 'دمج «' + a.name + '»';
+  $('#modal p').textContent = 'اختار التسجيل اللي هيتدمج معاه:';
+  others.forEach(x => {
+    const b = document.createElement('button'); b.className = 'opt';
+    b.innerHTML = ico('mic') + '<span></span>';
+    b.querySelector('span').textContent = x.name + ' · ' + folderPath(x.folderId);
+    b.onclick = () => mergeOrder(a.id, x.id);
+    $('#ml').appendChild(b);
+  });
+  $('#mc').onclick = closeModal;
+}
+function mergeOrder(aId, bId) {
+  const a = findRec(aId), b = findRec(bId); if (!a || !b) return;
+  openModal(`<h3>أيهم يكون الأول؟</h3><p style="color:var(--muted);line-height:1.8">التسجيلين هيتدمجوا في تسجيل واحد بالتتالي.</p><button class="opt" id="m1"></button><button class="opt" id="m2"></button><div class="m-actions"><button id="mc">إلغاء</button></div>`);
+  $('#m1').textContent = '«' + a.name + '» الأول، وبعده «' + b.name + '»';
+  $('#m2').textContent = '«' + b.name + '» الأول، وبعده «' + a.name + '»';
+  $('#m1').onclick = () => mergeRecs(a, b);
+  $('#m2').onclick = () => mergeRecs(b, a);
+  $('#mc').onclick = closeModal;
+}
+// `first` keeps its id, name, folder and date. `second` is removed from the list; its parts move into `first`.
+function mergeRecs(first, second) {
+  if (state.playing === first.id || state.playing === second.id) closePlayer();
+  if (contTarget === second.id) contTarget = null;
+  revokeUrl(first); revokeUrl(second);
+  const shift = first.dur || 0;
+  first.parts = first.parts.concat(second.parts);
+  first.markers = (first.markers || []).concat((second.markers || []).map(m => ({ ...m, t: m.t + shift })));
+  syncRec(first);
+  state.recs = state.recs.filter(x => x !== second);
+  closeModal(); render(); toast('اتدمجوا في «' + first.name + '»');
+}
+
 // Swaps the recording with its neighbour in the same folder and renumbers the folder (keeps values unique).
 function moveOrder(id, dir) {
   const r = findRec(id); if (!r) return;
@@ -234,7 +332,7 @@ function moveRec(id) {
   openModal(`<h3>نقل إلى</h3><div id="fl"></div><button class="opt" id="nf" style="color:var(--b)">+ فولدر جديد</button>`);
   state.folders.forEach(f => {
     const b = document.createElement('button'); b.className = 'opt'; b.innerHTML = ico('folder') + '<span></span>' + (r.folderId === f.id ? '<span style="margin-right:auto;color:var(--g)">✓</span>' : '');
-    b.querySelector('span').textContent = f.name; b.onclick = () => { r.folderId = f.id; closeModal(); render(); toast('اتنقل إلى «' + f.name + '»') }; $('#fl').appendChild(b);
+    b.querySelector('span').textContent = folderPath(f.id); b.onclick = () => { r.folderId = f.id; closeModal(); render(); toast('اتنقل إلى «' + f.name + '»') }; $('#fl').appendChild(b);
   });
   $('#nf').onclick = () => { closeModal(); askText('فولدر جديد', '', v => { const f = { id: nid(), name: v }; state.folders.push(f); r.folderId = f.id; render(); toast('اتنقل إلى «' + v + '»') }) };
 }
@@ -292,7 +390,7 @@ function openSave(blob, dur, ext, marks) {
     $('#sn').value = name; $('#sn').oninput = e => name = e.target.value;
     const sc = $('#sc');
     state.folders.forEach(f => {
-      const c = document.createElement('button'); c.className = 'chip' + (f.id === fid ? ' on' : ''); c.textContent = f.name;
+      const c = document.createElement('button'); c.className = 'chip' + (f.id === fid ? ' on' : ''); c.textContent = folderPath(f.id);
       c.onclick = () => { fid = f.id; sc.querySelectorAll('.chip').forEach(x => x.classList.remove('on')); c.classList.add('on') }; sc.appendChild(c);
     });
     const add = document.createElement('button'); add.className = 'chip add'; add.textContent = '+ فولدر جديد'; add.onclick = () => { adding = !adding; $('#nfw').classList.toggle('hidden', !adding); if (adding) $('#nfi').focus() }; sc.appendChild(add);
@@ -723,13 +821,14 @@ const CH = 3 * 1024 * 1024; // multiple of 3 so each base64 piece is independent
 // folderId: export only that folder (its recordings and its name); otherwise everything.
 async function writeBackup(sink, folderId = null) {
   const ids = await listBlobIds();
-  const source = folderId ? state.recs.filter(r => r.folderId === folderId) : state.recs;
+  const scope = folderId ? subtreeIds(folderId) : null;
+  const source = scope ? state.recs.filter(r => scope.has(r.folderId)) : state.recs;
   const recs = source.map(r => ({ r, parts: r.parts.filter(p => ids.has(p.key)) })).filter(x => x.parts.length);
   if (!recs.length) throw new Error('مفيش صوت متخزن');
-  const folders = folderId ? state.folders.filter(f => f.id === folderId) : state.folders;
+  const folders = scope ? state.folders.filter(f => scope.has(f.id)) : state.folders;
   const manifest = {
     app: 'recorder', version: 2, exportedAt: new Date().toISOString(),
-    folders: folders.map(f => ({ id: f.id, name: f.name })),
+    folders: folders.map(f => ({ id: f.id, name: f.name, parentId: f.id === folderId ? null : (f.parentId || null) })),
     recordings: recs.map(({ r, parts }) => ({
       id: r.id, name: r.name, folderId: r.folderId, order: r.order, date: r.date.toISOString(), markers: r.markers || [],
       parts: parts.map(p => ({ key: p.key, ext: p.ext, dur: p.dur, size: p.size, file: 'audio/' + p.key + p.ext }))
@@ -826,7 +925,7 @@ $('#shBtn').onclick = async () => {
 async function exportFolder(folderId) {
   const f = state.folders.find(x => x.id === folderId);
   if (!f) return;
-  if (!count(folderId)) { toast('الفولدر ده فاضي'); return }
+  if (!countTree(folderId)) { toast('الفولدر ده فاضي'); return }
   if (exporting) return; exporting = true;
   toast('بنجهّز ملف «' + f.name + '»…');
   try {
@@ -859,12 +958,24 @@ async function importZip(file) {
   let nf = 0, nr = 0, failed = false;
   try {
     const fmap = {};
-    for (const f of (m.folders || [])) {
-      if (!f || typeof f.name !== 'string' || !f.name.trim()) continue;
-      let ex = state.folders.find(x => x.name === f.name);
-      if (!ex) { ex = { id: nid(), name: f.name }; state.folders.push(ex); nf++ }
+    // Folders are placed parents-first. Names are matched only inside the same parent.
+    const place = (f, newParent) => {
+      let ex = state.folders.find(x => x.name === f.name && (x.parentId || null) === newParent);
+      if (!ex) { ex = { id: nid(), name: f.name, parentId: newParent }; state.folders.push(ex); nf++ }
       fmap[f.id] = ex.id;
+    };
+    const pending = (m.folders || []).filter(f => f && typeof f.name === 'string' && f.name.trim());
+    let progress = true;
+    while (pending.length && progress) {
+      progress = false;
+      for (let i = 0; i < pending.length; i++) {
+        const f = pending[i];
+        if (f.parentId != null && !(f.parentId in fmap)) continue; // its parent is not placed yet
+        place(f, f.parentId != null ? fmap[f.parentId] : null);
+        pending.splice(i, 1); i--; progress = true;
+      }
     }
+    for (const f of pending) place(f, null); // parent missing or a loop: put it at the top level
     const fallback = state.folders[0].id; // there is always at least one folder
     for (const r of m.recordings) {
       if (!r || typeof r.id !== 'string' || !r.id) continue;
@@ -919,7 +1030,8 @@ async function setupNative() {
     if ($('#sheet').classList.contains('open')) { closePlayer(); return }
     if ($('#scrim').classList.contains('open')) { if (!modalLock) closeModal(); return }
     if (busy) { toast('أنهِ التسجيل أو الغيه الأول'); return }
-    const up = { recpage: 'home', files: 'home', fview: 'files', settings: 'home' }[state.screen];
+    if (state.screen === 'fview') { goUp(); return }
+    const up = { recpage: 'home', files: 'home', settings: 'home' }[state.screen];
     if (up) show(up); else CapApp.exitApp();
   });
 }
