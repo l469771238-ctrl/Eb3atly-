@@ -211,3 +211,77 @@ test('audio is read from storage only when a recording is opened', async () => {
   assert.deepEqual(app.errors, []);
   app.w.close();
 });
+
+test('continuing a recording adds a part to it instead of making a new one', async () => {
+  const meta = {
+    folders: [{ id: 'f1', name: 'عام' }],
+    recs: [{ id: 'r1', name: 'محاضرة', folderId: 'f1', dur: 3, date: new Date().toISOString(), ext: '.webm', markers: [] }],
+  };
+  const app = await boot({ meta, blobs: { r1: new Uint8Array(4000) } });
+  app.$('#tFiles').click(); await sleep(30);
+  app.w.document.querySelector('#folList .fbtn').click(); await sleep(30);
+  app.w.document.querySelector('#list .more').click(); await sleep(20);
+  app.w.document.querySelector('#o5').click(); await sleep(30);
+  assert.ok(!app.$('#recpage').classList.contains('hidden'), 'record page opened');
+  app.$('#micBtn').click(); await sleep(60);
+  app.$('#stopBtn').click(); await sleep(150);
+  const recs = app.meta().recs;
+  assert.equal(recs.length, 1, 'still one recording');
+  assert.equal(recs[0].parts.length, 2, 'two parts now');
+  assert.equal(recs[0].parts[0].key, 'r1');
+  assert.notEqual(recs[0].parts[1].key, 'r1');
+  assert.deepEqual(app.errors, []);
+  app.w.close();
+});
+
+test('recordings inside a folder can be moved up and down', async () => {
+  const day = 86400000, now = Date.now();
+  const rec = (id, name, order) => ({ id, name, folderId: 'f1', dur: 1, order, date: new Date(now - day).toISOString(), ext: '.webm', size: 1, markers: [] });
+  const meta = {
+    folders: [{ id: 'f1', name: 'عام' }],
+    recs: [rec('r1', 'الأول', 1), rec('r2', 'التاني', 2), rec('r3', 'التالت', 3)],
+  };
+  const app = await boot({ meta, blobs: { r1: new Uint8Array([1]), r2: new Uint8Array([2]), r3: new Uint8Array([3]) } });
+  app.$('#tFiles').click(); await sleep(30);
+  app.w.document.querySelector('#folList .fbtn').click(); await sleep(30);
+  const names = () => app.meta().recs.slice().sort((a, b) => b.order - a.order).map(r => r.name);
+  assert.deepEqual(names(), ['التالت', 'التاني', 'الأول']);
+  app.w.document.querySelectorAll('#list .more')[2].click(); await sleep(20); // the last one ("الأول")
+  app.w.document.querySelector('#o6').click(); await sleep(30);              // move up
+  assert.deepEqual(names(), ['التالت', 'الأول', 'التاني']);
+  app.w.document.querySelectorAll('#list .more')[0].click(); await sleep(20); // "التالت" is first
+  app.w.document.querySelector('#o6').click(); await sleep(30);              // already first: nothing changes
+  assert.ok(app.$('#toast').textContent.includes('أول تسجيل'));
+  assert.deepEqual(names(), ['التالت', 'الأول', 'التاني']);
+  app.w.close();
+});
+
+test('the recording timer stays correct after a pause', async () => {
+  const app = await boot();
+  app.$('#tRec').click(); await sleep(30);
+  app.$('#micBtn').click(); await sleep(260);
+  app.$('#pauseBtn').click(); await sleep(260);
+  assert.equal(app.$('#timer').textContent, '00:00');
+  app.w.close();
+});
+
+test('an audio file from the device is imported into the chosen folder', async () => {
+  const app = await boot({ meta: { folders: [{ id: 'f1', name: 'عام' }], recs: [] } });
+  app.$('#tFiles').click(); await sleep(30);
+  app.w.document.querySelector('#folList .fbtn').click(); await sleep(30);
+  app.$('#fvMore').click(); await sleep(20);
+  app.w.document.querySelector('#o3').click(); await sleep(20);
+  const input = app.$('#adFile');
+  const file = new app.w.File([new Uint8Array(500)], 'محاضرة الصبح.m4a', { type: 'audio/mp4' });
+  Object.defineProperty(input, 'files', { value: [file], configurable: true });
+  input.dispatchEvent(new app.w.Event('change'));
+  await sleep(3400); // the duration probe waits up to 3 s in jsdom (no real media decoder)
+  const recs = app.meta().recs;
+  assert.equal(recs.length, 1);
+  assert.equal(recs[0].name, 'محاضرة الصبح');
+  assert.equal(recs[0].folderId, 'f1');
+  assert.equal(recs[0].parts[0].ext, '.m4a');
+  assert.equal(recs[0].parts[0].size, 500);
+  assert.deepEqual(app.errors, []);
+  app.w.close();
+});

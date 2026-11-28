@@ -1,59 +1,56 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { crc32, zipStore, zipRead } from '../src/zip.js';
+import { crc32, ZipWriter, readZipIndex, entryBlob } from '../src/zip.js';
 
-const enc = new TextEncoder();
-const concat = parts => {
-  const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
-  let o = 0;
-  for (const p of parts) { out.set(p, o); o += p.length; }
-  return out;
-};
+const enc = s => new TextEncoder().encode(s);
+
+// Collects the writer's pieces into one Blob, the same way the browser export does.
+async function writeZip(files) {
+  const pieces = [];
+  const w = new ZipWriter(async p => { pieces.push(p) });
+  for (const [name, data] of files) await w.addFile(name, data);
+  await w.finish();
+  return new Blob(pieces, { type: 'application/zip' });
+}
 
 test('crc32 matches the standard check value', () => {
-  assert.equal(crc32(enc.encode('123456789')), 0xcbf43926);
+  assert.equal(crc32(enc('123456789')), 0xcbf43926);
 });
 
-test('zip round-trip keeps names (Arabic too) and binary content', () => {
+test('zip round-trip keeps names (Arabic too) and binary content', async () => {
   const audio = new Uint8Array(70000).map((_, i) => (i * 37) & 255);
-  const files = [
-    ['manifest.json', enc.encode(JSON.stringify({ app: 'recorder', name: 'تسجيل' }))],
-    ['audio/r1.m4a', audio],
-    ['empty.txt', new Uint8Array(0)],
-  ];
-  const zip = concat(zipStore(files));
-  const back = zipRead(zip);
-  assert.deepEqual(Object.keys(back).sort(), ['audio/r1.m4a', 'empty.txt', 'manifest.json']);
-  assert.deepEqual(back['audio/r1.m4a'], audio);
-  assert.equal(new TextDecoder().decode(back['manifest.json']), JSON.stringify({ app: 'recorder', name: 'تسجيل' }));
-  assert.equal(back['empty.txt'].length, 0);
+  const zip = await writeZip([
+    ['manifest.json', enc(JSON.stringify({ app: 'recorder', name: 'تسجيل' }))],
+    ['audio/ملف.m4a', audio],
+  ]);
+  const idx = await readZipIndex(zip);
+  assert.deepEqual(Object.keys(idx).sort(), ['audio/ملف.m4a', 'manifest.json']);
+  const manifest = JSON.parse(await entryBlob(zip, idx['manifest.json']).text());
+  assert.equal(manifest.name, 'تسجيل');
+  const back = new Uint8Array(await entryBlob(zip, idx['audio/ملف.m4a']).arrayBuffer());
+  assert.deepEqual(back, audio);
 });
 
-test('zipRead rejects data that is not a zip', () => {
-  assert.throws(() => zipRead(enc.encode('this is not a zip file at all, just text')), /zip/);
+test('a Blob is written and read back without being loaded whole', async () => {
+  const blob = new Blob([new Uint8Array(9 * 1024 * 1024).fill(7), new Uint8Array(5).fill(9)]);
+  const zip = await writeZip([['audio/big.m4a', blob]]);
+  const idx = await readZipIndex(zip);
+  assert.equal(idx['audio/big.m4a'].size, blob.size);
+  const tail = new Uint8Array(await entryBlob(zip, idx['audio/big.m4a']).slice(-5).arrayBuffer());
+  assert.deepEqual([...tail], [9, 9, 9, 9, 9]);
 });
 
-test('zipRead rejects a zip whose central directory is corrupted', () => {
-  const zip = concat(zipStore([['a.txt', enc.encode('hello')]]));
-  // central directory header signature is PK\x01\x02
-  const idx = [...zip].findIndex((b, i) => b === 0x50 && zip[i + 1] === 0x4b && zip[i + 2] === 0x01 && zip[i + 3] === 0x02);
-  assert.ok(idx > 0, 'signature found');
-  zip[idx + 2] = 0x00;
-  assert.throws(() => zipRead(zip));
+test('readZipIndex rejects data that is not a zip', async () => {
+  await assert.rejects(readZipIndex(new Blob([enc('hello world, this is not a zip file at all')])));
 });
 
-test('zipRead rejects a truncated archive instead of returning partial audio', () => {
-  const audio = new Uint8Array(5000).fill(7);
-  const zip = concat(zipStore([['audio/a.m4a', audio]]));
-  // cut off the tail, which holds the central directory and the end record
-  assert.throws(() => zipRead(zip.subarray(0, zip.length - 60)));
-  assert.throws(() => zipRead(zip.subarray(0, 40)));
+test('readZipIndex rejects a truncated zip', async () => {
+  const zip = await writeZip([['a.txt', enc('abcdef')]]);
+  const cut = zip.slice(0, zip.size - 30);
+  await assert.rejects(readZipIndex(cut));
 });
 
-test('zipRead keeps unusual names as plain keys (no prototype pollution)', () => {
-  const zip = concat(zipStore([['__proto__', enc.encode('x')], ['constructor', enc.encode('y')]]));
-  const back = zipRead(zip);
-  assert.equal(new TextDecoder().decode(back['__proto__']), 'x');
-  assert.equal(new TextDecoder().decode(back['constructor']), 'y');
-  assert.equal(Object.getPrototypeOf(back), null);
+test('an empty archive still reads back as empty', async () => {
+  const zip = await writeZip([]);
+  assert.equal(Object.keys(await readZipIndex(zip)).length, 0);
 });

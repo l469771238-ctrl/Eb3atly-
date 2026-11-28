@@ -1,6 +1,7 @@
 package com.eb3atly.recorder;
 
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
 import android.media.MediaRecorder;
 import android.os.Build;
@@ -19,6 +20,11 @@ import java.io.File;
 /**
  * Native AAC (m4a) recorder with pause/resume that keeps working in the background.
  * JS API: start, pause, resume, stop, status, plus checkPermissions / requestPermissions.
+ *
+ * The recorder is kept in static fields, not in this instance. Android can destroy the
+ * Activity (and this plugin object) while the app is in the background; the recording
+ * keeps going because the foreground service keeps the process alive. When the app is
+ * opened again, JS calls status() and picks the recording up where it was.
  */
 @CapacitorPlugin(
     name = "AudioRecorder",
@@ -27,15 +33,30 @@ import java.io.File;
 public class AudioRecorderPlugin extends Plugin {
 
     static final String MIC = "microphone";
+    static final String EVENT_INTERRUPTED = "recordingInterrupted";
+    static final String EVENT_STOPPED = "recordingStopped";
 
-    private MediaRecorder recorder;
-    private File currentFile;
-    private long accumulatedMs = 0;   // time recorded before the last pause
-    private long segmentStartMs = 0;  // when the current (unpaused) segment started
-    private boolean paused = false;
-    // Set when the system stopped the recorder on its own (e.g. a call took the mic).
-    // JS collects it with stop(), so the audio captured so far is not lost.
-    private JSObject pendingResult;
+    private static MediaRecorder recorder;
+    private static File currentFile;
+    private static long accumulatedMs = 0;   // time recorded before the last pause
+    private static long segmentStartMs = 0;  // when the current (unpaused) segment started
+    private static boolean paused = false;
+    private static long lastCapturedMs = 0;
+    // Set when the recording was finished without JS asking for it (system stopped the mic,
+    // or the notification's Stop button). JS collects it with stop() or status().
+    private static JSObject pendingResult;
+    private static long pendingMs = 0;
+    private static Context appContext;
+    private static AudioRecorderPlugin active; // the plugin object of the current Activity, if any
+
+    @Override
+    public void load() {
+        super.load();
+        active = this;
+        appContext = getContext().getApplicationContext();
+        // Temp files from an earlier process that nobody is going to collect.
+        if (recorder == null && pendingResult == null) deleteOldTemp(appContext);
+    }
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -92,13 +113,14 @@ public class AudioRecorderPlugin extends Plugin {
             segmentStartMs = SystemClock.elapsedRealtime();
             paused = false;
             pendingResult = null;
+            pendingMs = 0;
 
             JSObject out = new JSObject();
             out.put("value", true);
             call.resolve(out);
         } catch (Exception e) {
             releaseRecorder();
-            stopService();
+            stopService(getContext());
             call.reject("Could not start recording: " + e.getMessage(), "FAILED_TO_RECORD");
         }
     }
@@ -149,6 +171,7 @@ public class AudioRecorderPlugin extends Plugin {
             JSObject out = new JSObject();
             out.put("value", pendingResult);
             pendingResult = null;
+            pendingMs = 0;
             call.resolve(out);
             return;
         }
@@ -156,6 +179,42 @@ public class AudioRecorderPlugin extends Plugin {
             call.reject("No recording in progress", "RECORDING_HAS_NOT_STARTED");
             return;
         }
+        JSObject value = captureAndRelease(getContext());
+        if (value == null) {
+            call.reject("Recording stopped too early", "EMPTY_RECORDING");
+            return;
+        }
+        JSObject out = new JSObject();
+        out.put("value", value);
+        call.resolve(out);
+    }
+
+    @PluginMethod
+    public void status(PluginCall call) {
+        JSObject out = new JSObject();
+        String st;
+        long ms = 0;
+        if (recorder != null) {
+            st = paused ? "PAUSED" : "RECORDING";
+            ms = durationMs();
+        } else if (pendingResult != null) {
+            st = "INTERRUPTED";
+            ms = pendingMs;
+        } else {
+            st = "NONE";
+        }
+        out.put("status", st);
+        out.put("msDuration", ms);
+        call.resolve(out);
+    }
+
+    private static long durationMs() {
+        return accumulatedMs + (paused ? 0 : SystemClock.elapsedRealtime() - segmentStartMs);
+    }
+
+    // Stops the recorder and returns the finished file, or null when nothing usable was captured.
+    private static JSObject captureAndRelease(Context ctx) {
+        if (recorder == null) return null;
         long total = durationMs();
         File file = currentFile;
         boolean ok = true;
@@ -166,51 +225,38 @@ public class AudioRecorderPlugin extends Plugin {
             ok = false;
         }
         releaseRecorder();
-        stopService();
-
-        if (!ok || !file.exists() || file.length() == 0) {
-            file.delete();
-            call.reject("Recording stopped too early", "EMPTY_RECORDING");
-            return;
+        stopService(ctx);
+        lastCapturedMs = total;
+        if (!ok || file == null || !file.exists() || file.length() == 0) {
+            if (file != null) file.delete();
+            return null;
         }
         JSObject value = new JSObject();
         value.put("path", file.getAbsolutePath());
         value.put("msDuration", total);
         value.put("mimeType", "audio/mp4");
-        JSObject out = new JSObject();
-        out.put("value", value);
-        call.resolve(out);
+        return value;
     }
 
-    @PluginMethod
-    public void status(PluginCall call) {
-        JSObject out = new JSObject();
-        out.put("status", recorder == null ? "NONE" : (paused ? "PAUSED" : "RECORDING"));
-        call.resolve(out);
+    private static void keepPending(JSObject value) {
+        pendingResult = value;
+        pendingMs = lastCapturedMs;
     }
 
-    private long durationMs() {
-        return accumulatedMs + (paused ? 0 : SystemClock.elapsedRealtime() - segmentStartMs);
-    }
-
-    // Runs on the main thread when MediaRecorder reports an error. Finalize what was captured.
-    private void onRecorderFailed() {
+    // Runs when MediaRecorder reports an error. Finalize what was captured and tell JS.
+    private static void onRecorderFailed() {
         if (recorder == null) return;
-        long total = durationMs();
-        File file = currentFile;
-        try { recorder.stop(); } catch (RuntimeException ignored) { }
-        releaseRecorder();
-        stopService();
-        if (file != null && file.exists() && file.length() > 0) {
-            JSObject value = new JSObject();
-            value.put("path", file.getAbsolutePath());
-            value.put("msDuration", total);
-            value.put("mimeType", "audio/mp4");
-            pendingResult = value;
-        } else if (file != null) {
-            file.delete();
-        }
-        notifyListeners("recordingInterrupted", new JSObject());
+        JSObject value = captureAndRelease(appContext);
+        if (value != null) keepPending(value);
+        if (active != null) active.notifyListeners(EVENT_INTERRUPTED, new JSObject());
+    }
+
+    // Called by the notification's Stop button. The recording is saved and JS collects it later.
+    static void stopFromNotification(Context ctx) {
+        if (recorder == null) return;
+        JSObject value = captureAndRelease(ctx);
+        if (value != null) keepPending(value);
+        if (active != null) active.notifyListeners(EVENT_STOPPED, new JSObject());
     }
 
     private void resolveValue(PluginCall call, boolean value) {
@@ -219,7 +265,7 @@ public class AudioRecorderPlugin extends Plugin {
         call.resolve(out);
     }
 
-    private void releaseRecorder() {
+    private static void releaseRecorder() {
         if (recorder != null) {
             try { recorder.release(); } catch (Exception ignored) { }
         }
@@ -229,17 +275,21 @@ public class AudioRecorderPlugin extends Plugin {
         accumulatedMs = 0;
     }
 
-    private void stopService() {
-        getContext().stopService(new Intent(getContext(), AudioRecorderService.class));
+    private static void stopService(Context ctx) {
+        if (ctx != null) ctx.stopService(new Intent(ctx, AudioRecorderService.class));
+    }
+
+    private static void deleteOldTemp(Context ctx) {
+        File dir = new File(ctx.getCacheDir(), "rec-tmp");
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) f.delete();
     }
 
     @Override
     protected void handleOnDestroy() {
-        if (recorder != null) {
-            try { recorder.stop(); } catch (RuntimeException ignored) { }
-            releaseRecorder();
-            stopService();
-        }
+        // Do NOT stop the recording here: the Activity can be destroyed while the recording must go on.
+        if (active == this) active = null;
         super.handleOnDestroy();
     }
 }

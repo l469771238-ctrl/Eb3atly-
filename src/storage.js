@@ -55,6 +55,11 @@ export function deleteBlob(id) {
   return tx('readwrite', (s) => s.delete(id));
 }
 
+export function deleteBlobs(ids) {
+  if (!ids.length) return Promise.resolve();
+  return tx('readwrite', (s) => { ids.forEach((id) => s.delete(id)); });
+}
+
 // Ids of all stored audio files (keys only, no audio is read).
 export async function listBlobIds() {
   const db = await openDb();
