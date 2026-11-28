@@ -1,0 +1,8 @@
+{
+  "appId": "com.eb3atly.recorder",
+  "appName": "A.R صوتي",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false
+  }
+}
