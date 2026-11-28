@@ -88,7 +88,12 @@ export function loadMeta() {
     const raw = localStorage.getItem(META_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
+    // Unreadable metadata is copied aside before the app starts writing a fresh copy, so nothing is lost.
     console.warn('Could not read saved metadata', e);
+    try {
+      const raw = localStorage.getItem(META_KEY);
+      if (raw) localStorage.setItem(META_KEY + '.unreadable-' + Date.now(), raw);
+    } catch (e2) { throw new Error('metadata unreadable and could not be backed up') }
     return null;
   }
 }

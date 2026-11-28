@@ -9,7 +9,7 @@ import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 // Native recorder (android/app/src/main/java/com/eb3atly/recorder/AudioRecorderPlugin.java)
 const AudioRecorder = registerPlugin('AudioRecorder');
-import { loadMeta, saveMeta, putBlob, getBlob, deleteBlobs, pruneBlobs, listBlobIds } from './storage.js';
+import { loadMeta, saveMeta, putBlob, getBlob, deleteBlobs, listBlobIds } from './storage.js';
 import { ZipWriter, readZipIndex, entryBlob } from './zip.js';
 
 const isNative = Capacitor.isNativePlatform();
@@ -113,9 +113,7 @@ async function hydrate() {
       recs.push(rec);
     }
     state.recs = recs;
-    const keep = new Set();
-    recs.forEach(r => r.parts.forEach(p => keep.add(p.key)));
-    await pruneBlobs(keep).catch(() => {});
+    // Audio that no metadata points to is kept (not pruned): it may be a recording saved just before a crash.
   }
   ready = true;
 }
@@ -343,7 +341,8 @@ function pickAudio(folderId) { pickFolderId = folderId; $('#adFile').click() }
 $('#adFile').onchange = async e => {
   const files = [...e.target.files]; e.target.value = '';
   if (!files.length) return;
-  const fid = pickFolderId || state.folders[0].id;
+  const fid = (pickFolderId && state.folders.some(f => f.id === pickFolderId)) ? pickFolderId : state.folders[0].id;
+  pickFolderId = null;
   let ok = 0;
   for (const f of files) { if (await importAudio(f, fid)) ok++ }
   render();
@@ -588,7 +587,8 @@ async function finishNative() {
   let res;
   try { res = await AudioRecorder.stop() }
   catch (e) { endUI(); toast(nativeErr(e)); return }
-  const path = res.value.path;
+  const path = res && res.value ? res.value.path : null;
+  if (!path) { endUI(); toast('ما قدرناش نلاقي ملف التسجيل'); return }
   if (cancelled) { endUI(); removeTmp(path); recMarks = []; renderRecMarks(); contTarget = null; toast('اتلغى التسجيل'); return }
   try {
     const blob = await (await fetch(Capacitor.convertFileSrc(path))).blob();

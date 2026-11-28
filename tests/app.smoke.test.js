@@ -73,7 +73,7 @@ async function boot({ meta = null, blobs = {} } = {}) {
       this.onstop && this.onstop();
     }
   };
-  if (meta) w.localStorage.setItem('recorder.meta.v1', JSON.stringify(meta));
+  if (meta) w.localStorage.setItem('recorder.meta.v1', typeof meta === 'string' ? meta : JSON.stringify(meta));
   if (Object.keys(blobs).length) {
     await new Promise((res, rej) => {
       const req = fake.indexedDB.open('recorder', 1);
@@ -406,5 +406,14 @@ test('a folder ZIP includes the recordings of its sub-folders', async () => {
   assert.deepEqual(Object.keys(idx).filter(n => n.startsWith('audio/')).length, 3, 'a1, a2 and b1');
   const manifest = JSON.parse(new TextDecoder().decode(new Uint8Array(await captured.slice(idx['manifest.json'].start, idx['manifest.json'].start + idx['manifest.json'].size).arrayBuffer())));
   assert.deepEqual(manifest.folders.map(f => [f.name, f.parentId]), [['شغل', null], ['مشاريع', 'f1']]);
+  app.w.close();
+});
+
+test('unreadable saved metadata is copied aside, not silently overwritten', async () => {
+  const app = await boot({ meta: '{broken json', blobs: {} });
+  const keys = Object.keys(app.w.localStorage);
+  assert.ok(keys.some(k => k.startsWith('recorder.meta.v1.unreadable-')), 'a backup copy exists');
+  const copy = keys.find(k => k.startsWith('recorder.meta.v1.unreadable-'));
+  assert.equal(app.w.localStorage.getItem(copy), '{broken json');
   app.w.close();
 });

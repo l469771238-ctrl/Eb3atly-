@@ -154,7 +154,9 @@ final class AdtsRecorderEngine {
         } finally {
             release();
         }
-        resultOk = !error && file.exists() && file.length() > 0 && samples > 0;
+        // Frames are written as they are encoded, so a recording that was cut short (error) still has
+        // everything before the cut. Keep it; only an empty file is removed.
+        resultOk = file.exists() && file.length() > 0 && samples > 0;
         boolean interrupted = error && !stopRequested;
         if (!resultOk) file.delete();
         done.countDown();
