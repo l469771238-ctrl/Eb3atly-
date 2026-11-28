@@ -422,19 +422,20 @@ async function startNative() {
 // Android: when the app is opened again while the native recorder is still running (or stopped by the system),
 // the screen is put back into the recording state, so nothing is lost.
 async function recoverNative() {
-  if (!isNative) return;
+  if (!isNative) return false;
   let s;
-  try { s = await AudioRecorder.status() } catch (e) { return }
+  try { s = await AudioRecorder.status() } catch (e) { return false }
   const st = s && s.status;
-  if (st !== 'RECORDING' && st !== 'PAUSED' && st !== 'INTERRUPTED') return;
+  if (st !== 'RECORDING' && st !== 'PAUSED' && st !== 'INTERRUPTED') return false;
   busy = true; stopping = false; cancelled = false; recBase = 0; contTarget = null;
   acc = Number(s.msDuration) || 0; t0 = Date.now(); paused = st !== 'RECORDING';
   recMarks = []; renderRecMarks(); show('recpage'); setRecUI(true);
-  if (st === 'INTERRUPTED') { toast('انقطع التسجيل. هنحفظ اللي اتسجّل لحد دلوقتي'); stopRec(); return }
+  if (st === 'INTERRUPTED') { toast('انقطع التسجيل. هنحفظ اللي اتسجّل لحد دلوقتي'); stopRec(); return true }
   $('#pauseIco').innerHTML = paused ? ICON.play : ICON.pause;
   $('#rpState').textContent = paused ? 'متوقف مؤقتاً' : 'بيسجّل…';
   startTimer();
   toast('لقينا تسجيل شغال ورجعناك ليه');
+  return true;
 }
 // Android: the native side stopped on its own (e.g. a phone call took the mic) and kept what it had.
 function onNativeInterrupted() {
@@ -668,7 +669,13 @@ $('#addMk').onclick = () => {
 };
 
 /* ---------- recording quality ---------- */
-function extFor(t) { return /mp4|m4a|aac/.test(t || '') ? '.m4a' : /wav/.test(t || '') ? '.wav' : '.webm' }
+function extFor(t) {
+  t = t || '';
+  if (/mp4|m4a/.test(t)) return '.m4a';
+  if (/aac/.test(t)) return '.aac';
+  if (/wav/.test(t)) return '.wav';
+  return '.webm';
+}
 function recOpts() {
   const o = { audioBitsPerSecond: state.quality === 'm4a-mid' ? 128000 : 256000 };
   const types = ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
@@ -692,7 +699,7 @@ function renderSettings() {
   $('#nsSw').classList.toggle('on', state.denoise);
   $('#qOpts').classList.toggle('hidden', isNative);
   $('#nsRow').classList.toggle('hidden', isNative);
-  $('#qDesc').textContent = isNative ? 'على الموبايل التسجيل بيتعمل بصيغة M4A (AAC) بجودة ثابتة وواضحة.' : 'الأعلى جودة أوضح وأكبر حجماً. الصيغة بتتحدد حسب المتصفح.';
+  $('#qDesc').textContent = isNative ? 'على الموبايل التسجيل بيتعمل بصيغة AAC (ADTS) بجودة ثابتة وواضحة، وكل جزء بيتكتب على الملف وقت التسجيل.' : 'الأعلى جودة أوضح وأكبر حجماً. الصيغة بتتحدد حسب المتصفح.';
   $('#shBtn').classList.toggle('hidden', isNative);
   $('#exTxt').textContent = isNative ? 'تصدير النسخة (مشاركة / حفظ)' : 'تصدير نسخة (ZIP)';
   const mb = state.recs.reduce((a, r) => a + (r.size || 0), 0) / 1048576;
@@ -814,7 +821,7 @@ $('#shBtn').onclick = async () => {
 };
 $('#imBtn').onclick = () => $('#imFile').click();
 $('#imFile').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importZip(f) };
-const MIME = { '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.webm': 'audio/webm' };
+const MIME = { '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.wav': 'audio/wav', '.webm': 'audio/webm' };
 async function importZip(file) {
   let entries, m;
   try {
@@ -891,12 +898,39 @@ async function setupNative() {
   });
 }
 
+// Android: recordings left in the temp folder by a killed process. Each one is saved as a new recording.
+async function recoverOrphans() {
+  if (!isNative) return;
+  let res;
+  try { res = await AudioRecorder.listOrphans() } catch (e) { return }
+  const files = (res && res.files) || [];
+  let n = 0;
+  for (const f of files) {
+    try {
+      const blob = await (await fetch(Capacitor.convertFileSrc(f.path))).blob();
+      if (!blob.size) continue;
+      const id = nid(), d = new Date();
+      await putBlob(id, blob);
+      const rec = {
+        id, name: 'تسجيل مسترجع · ' + dateStr(d), folderId: state.folders[0].id, order: Date.now(), date: d, markers: [],
+        parts: [{ key: id, ext: '.aac', dur: (Number(f.msDuration) || 0) / 1000, size: blob.size }]
+      };
+      syncRec(rec);
+      state.recs.push(rec);
+      n++;
+      await AudioRecorder.deleteOrphan({ path: f.path }).catch(() => { });
+    } catch (e) { console.error('Could not recover a recording', e) }
+  }
+  if (n) { render(); toast(`لقينا ${n} تسجيل اتقطع واسترجعناه، وبقوا في أول فولدر`) }
+}
+
 /* ---------- init ---------- */
 async function init() {
   // If loading the saved state fails, the app still opens; saving stays disabled so nothing is overwritten.
   try { await hydrate() } catch (e) { console.error('Could not load saved recordings', e); toast('تعذّر تحميل التسجيلات المحفوظة. جرّب تفتح التطبيق تاني') }
   await setupNative();
   render(); idleWave();
-  await recoverNative();
+  const resumed = await recoverNative();
+  if (!resumed) await recoverOrphans();
 }
 init();
