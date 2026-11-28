@@ -181,8 +181,9 @@ function dropRecAudio(r) { revokeUrl(r); deleteBlobs(r.parts.map(p => p.key)).ca
 
 function folderOptions() {
   const f = state.folders.find(x => x.id === state.cur); if (!f) return;
-  openModal(`<h3></h3><button class="opt" id="o3">${ico('dl')}استيراد ملف صوتي من الجهاز</button><button class="opt" id="o1">${ico('edit')}إعادة تسمية الفولدر</button><button class="opt danger" id="o2">${ico('del')}حذف الفولدر</button>`);
+  openModal(`<h3></h3><button class="opt" id="o4">${ico('dl')}تصدير الفولدر كملف ZIP (كل تسجيلاته)</button><button class="opt" id="o3">${ico('dl')}استيراد ملف صوتي من الجهاز</button><button class="opt" id="o1">${ico('edit')}إعادة تسمية الفولدر</button><button class="opt danger" id="o2">${ico('del')}حذف الفولدر</button>`);
   $('#modal h3').textContent = f.name;
+  $('#o4').onclick = () => { closeModal(); exportFolder(f.id) };
   $('#o3').onclick = () => { closeModal(); pickAudio(f.id) };
   $('#o1').onclick = () => { closeModal(); askText('اسم الفولدر', f.name, v => { f.name = v; render() }) };
   $('#o2').onclick = () => {
@@ -719,13 +720,16 @@ const safeName = s => (String(s || '').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').t
 const CH = 3 * 1024 * 1024; // multiple of 3 so each base64 piece is independent
 
 // Writes the backup as a series of pieces. Only the parts that still have audio are included.
-async function writeBackup(sink) {
+// folderId: export only that folder (its recordings and its name); otherwise everything.
+async function writeBackup(sink, folderId = null) {
   const ids = await listBlobIds();
-  const recs = state.recs.map(r => ({ r, parts: r.parts.filter(p => ids.has(p.key)) })).filter(x => x.parts.length);
+  const source = folderId ? state.recs.filter(r => r.folderId === folderId) : state.recs;
+  const recs = source.map(r => ({ r, parts: r.parts.filter(p => ids.has(p.key)) })).filter(x => x.parts.length);
   if (!recs.length) throw new Error('مفيش صوت متخزن');
+  const folders = folderId ? state.folders.filter(f => f.id === folderId) : state.folders;
   const manifest = {
     app: 'recorder', version: 2, exportedAt: new Date().toISOString(),
-    folders: state.folders.map(f => ({ id: f.id, name: f.name })),
+    folders: folders.map(f => ({ id: f.id, name: f.name })),
     recordings: recs.map(({ r, parts }) => ({
       id: r.id, name: r.name, folderId: r.folderId, order: r.order, date: r.date.toISOString(), markers: r.markers || [],
       parts: parts.map(p => ({ key: p.key, ext: p.ext, dur: p.dur, size: p.size, file: 'audio/' + p.key + p.ext }))
@@ -819,6 +823,28 @@ $('#shBtn').onclick = async () => {
     } else toast('المشاركة مش مدعومة هنا. استخدم «تصدير» وارفع الملف على درايف');
   } catch (e) { }
 };
+async function exportFolder(folderId) {
+  const f = state.folders.find(x => x.id === folderId);
+  if (!f) return;
+  if (!count(folderId)) { toast('الفولدر ده فاضي'); return }
+  if (exporting) return; exporting = true;
+  toast('بنجهّز ملف «' + f.name + '»…');
+  try {
+    const name = safeName(f.name) + ' - ' + new Date().toISOString().slice(0, 10) + '.zip';
+    if (isNative) {
+      await writeBackup(cacheSink(name), folderId);
+      await shareCacheFiles([name], f.name);
+    } else {
+      const pieces = [];
+      await writeBackup(async p => { pieces.push(p) }, folderId);
+      downloadBlob(new Blob(pieces, { type: BACKUP_TYPE }), name);
+    }
+    toast('اتجهّز ملف الفولدر');
+  } catch (e) {
+    console.error(e);
+    toast('ما اتصدّرش الفولدر' + (e && e.message ? ': ' + e.message : ''));
+  } finally { exporting = false }
+}
 $('#imBtn').onclick = () => $('#imFile').click();
 $('#imFile').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importZip(f) };
 const MIME = { '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.wav': 'audio/wav', '.webm': 'audio/webm' };

@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'vite';
 import { JSDOM } from 'jsdom';
+import { TextEncoder, TextDecoder } from 'node:util';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -42,6 +43,13 @@ async function boot({ meta = null, blobs = {} } = {}) {
   w.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ width: 300, height: 60 });
   w.HTMLElement.prototype.scrollTo = () => {};
   w.devicePixelRatio = 1;
+  // jsdom lacks these browser APIs (real browsers have them)
+  if (!w.Blob.prototype.arrayBuffer) {
+    w.Blob.prototype.arrayBuffer = function () {
+      return new Promise((res, rej) => { const fr = new w.FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => rej(fr.error); fr.readAsArrayBuffer(this); });
+    };
+  }
+  w.TextEncoder = TextEncoder; w.TextDecoder = TextDecoder;
   w.URL.createObjectURL = () => 'blob:test'; w.URL.revokeObjectURL = () => {};
   w.HTMLMediaElement.prototype.play = () => Promise.resolve();
   w.HTMLMediaElement.prototype.pause = () => {};
@@ -72,7 +80,7 @@ async function boot({ meta = null, blobs = {} } = {}) {
       req.onupgradeneeded = () => req.result.createObjectStore('blobs');
       req.onsuccess = () => {
         const t = req.result.transaction('blobs', 'readwrite');
-        for (const [k, v] of Object.entries(blobs)) t.objectStore('blobs').put(new w.Blob([v]), k);
+        for (const [k, v] of Object.entries(blobs)) t.objectStore("blobs").put(v, k);
         t.oncomplete = res; t.onerror = rej;
       };
       req.onerror = rej;
@@ -282,6 +290,36 @@ test('an audio file from the device is imported into the chosen folder', async (
   assert.equal(recs[0].folderId, 'f1');
   assert.equal(recs[0].parts[0].ext, '.m4a');
   assert.equal(recs[0].parts[0].size, 500);
+  assert.deepEqual(app.errors, []);
+  app.w.close();
+});
+
+test('a folder can be exported as a ZIP with only its recordings', async () => {
+  const { readZipIndex, entryBlob } = await import('../src/zip.js');
+  const day = new Date().toISOString();
+  const meta = {
+    folders: [{ id: 'f1', name: 'شغل' }, { id: 'f2', name: 'بيت' }],
+    recs: [
+      { id: 'a1', name: 'اجتماع', folderId: 'f1', dur: 2, order: 1, date: day, ext: '.webm', markers: [] },
+      { id: 'a2', name: 'ملاحظات', folderId: 'f1', dur: 2, order: 2, date: day, ext: '.webm', markers: [] },
+      { id: 'b1', name: 'وصفة', folderId: 'f2', dur: 2, order: 3, date: day, ext: '.webm', markers: [] },
+    ],
+  };
+  const app = await boot({ meta, blobs: { a1: new Uint8Array([1, 2]), a2: new Uint8Array([3]), b1: new Uint8Array([4]) } });
+  let captured = null;
+  app.w.URL.createObjectURL = b => { captured = b; return 'blob:x'; };
+  app.$('#tFiles').click(); await sleep(30);
+  app.w.document.querySelector('#folList .fbtn').click(); await sleep(30); // شغل
+  app.$('#fvMore').click(); await sleep(20);
+  app.w.document.querySelector('#o4').click(); await sleep(150);
+  assert.ok(captured, 'a zip was produced');
+  const idx = await readZipIndex(captured);
+  const names = Object.keys(idx).sort();
+  assert.ok(names.includes('manifest.json'));
+  assert.equal(names.filter(n => n.startsWith('audio/')).length, 2, 'only the two recordings of this folder');
+  const manifest = JSON.parse(new TextDecoder().decode(new Uint8Array(await entryBlob(captured, idx['manifest.json']).arrayBuffer())));
+  assert.deepEqual(manifest.folders.map(f => f.name), ['شغل']);
+  assert.deepEqual(manifest.recordings.map(r => r.name).sort(), ['اجتماع', 'ملاحظات']);
   assert.deepEqual(app.errors, []);
   app.w.close();
 });

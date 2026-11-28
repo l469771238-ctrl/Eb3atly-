@@ -57,9 +57,13 @@ export class ZipWriter {
 
   async addFile(name, data) {
     const nb = enc(name);
-    const size = data instanceof Blob ? data.size : data.length;
+    // Byte arrays are detected with ArrayBuffer.isView, which also works for arrays from another realm (e.g. jsdom).
+    // Anything else is treated as a Blob.
+    const bytes = ArrayBuffer.isView(data);
+    const size = bytes ? data.length : data.size;
+    if (!Number.isFinite(size) || size < 0) throw new Error('zip: unknown size for ' + name);
     if (size > MAX32 || this.offset > MAX32) throw new Error('zip: backup is too large for this format');
-    const crc = data instanceof Blob ? await crcOfBlob(data) : crc32(data);
+    const crc = bytes ? crc32(data) : await crcOfBlob(data);
 
     const lh = new DataView(new ArrayBuffer(30));
     lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
