@@ -89,14 +89,15 @@ async function boot({ meta = null, blobs = {} } = {}) {
   w.eval(bundle);
   await sleep(250);
   const $ = s => w.document.querySelector(s);
-  return { w, $, errors, meta: () => JSON.parse(w.localStorage.getItem('recorder.meta.v1')) };
+  const readMeta = () => JSON.parse(w.localStorage.getItem('recorder.meta.v1'));
+  return { w, $, errors, meta: readMeta, metaSoon: async () => { await sleep(320); return readMeta() } };
 }
 
 test('fresh install starts empty and persists the default folders', async () => {
   const app = await boot();
   assert.deepEqual(app.errors, []);
   assert.ok(app.$('#homeSub').textContent.includes('سجّل وخزّن'));
-  assert.equal(app.meta().folders.length, 3);
+  assert.equal((await app.metaSoon()).folders.length, 3);
   app.w.close();
 });
 
@@ -133,7 +134,7 @@ test('record -> pause -> stop -> save persists the recording', async () => {
   app.$('#sn').value = 'تسجيل تجريبي';
   app.$('#sn').dispatchEvent(new app.w.Event('input'));
   app.$('#ss').click(); await sleep(150);
-  const recs = app.meta().recs;
+  const recs = (await app.metaSoon()).recs;
   assert.equal(recs.length, 1);
   assert.equal(recs[0].name, 'تسجيل تجريبي');
   assert.deepEqual(app.errors, []);
@@ -147,7 +148,7 @@ test('the last remaining folder cannot be deleted', async () => {
   app.$('#fvMore').click(); await sleep(30);
   app.w.document.querySelector('#o2').click(); await sleep(30);
   assert.ok(app.$('#toast').textContent.includes('فولدر واحد على الأقل'));
-  assert.equal(app.meta().folders.length, 1);
+  assert.equal((await app.metaSoon()).folders.length, 1);
   app.w.close();
 });
 
@@ -177,7 +178,7 @@ test('marker rename and delete are saved, not just shown', async () => {
   // delete the second marker
   app.w.document.querySelectorAll('#mkList .more')[1].click(); await sleep(20);
   app.w.document.querySelector('#k2').click(); await sleep(30);
-  const saved = app.meta().recs[0].markers;
+  const saved = (await app.metaSoon()).recs[0].markers;
   assert.equal(saved.length, 1, JSON.stringify(saved));
   assert.equal(saved[0].name, 'جديد');
   app.w.close();
@@ -199,7 +200,7 @@ test('search ignores letter case', async () => {
 
 test('the old WAV quality setting falls back to the default', async () => {
   const app = await boot({ meta: { folders: [{ id: 'f1', name: 'عام' }], recs: [], quality: 'wav' } });
-  assert.equal(app.meta().quality, 'm4a-high');
+  assert.equal((await app.metaSoon()).quality, 'm4a-high');
   app.$('#gearBtn').click(); await sleep(30);
   assert.equal(app.w.document.querySelectorAll('#qOpts .optrow').length, 2);
   app.w.close();
@@ -211,7 +212,7 @@ test('audio is read from storage only when a recording is opened', async () => {
     recs: [{ id: 'r1', name: 'ملف كبير', folderId: 'f1', dur: 30, date: new Date().toISOString(), ext: '.webm', size: 4000, markers: [] }],
   };
   const app = await boot({ meta, blobs: { r1: new Uint8Array(4000) } });
-  assert.equal(app.meta().recs[0].size, 4000);
+  assert.equal((await app.metaSoon()).recs[0].size, 4000);
   app.$('#tFiles').click(); await sleep(30);
   app.w.document.querySelector('#folList .fbtn').click(); await sleep(30);
   app.w.document.querySelector('#list .play').click(); await sleep(80);
@@ -233,7 +234,7 @@ test('continuing a recording adds a part to it instead of making a new one', asy
   assert.ok(!app.$('#recpage').classList.contains('hidden'), 'record page opened');
   app.$('#micBtn').click(); await sleep(60);
   app.$('#stopBtn').click(); await sleep(150);
-  const recs = app.meta().recs;
+  const recs = (await app.metaSoon()).recs;
   assert.equal(recs.length, 1, 'still one recording');
   assert.equal(recs[0].parts.length, 2, 'two parts now');
   assert.equal(recs[0].parts[0].key, 'r1');
@@ -252,15 +253,15 @@ test('recordings inside a folder can be moved up and down', async () => {
   const app = await boot({ meta, blobs: { r1: new Uint8Array([1]), r2: new Uint8Array([2]), r3: new Uint8Array([3]) } });
   app.$('#tFiles').click(); await sleep(30);
   app.w.document.querySelector('#folList .fbtn').click(); await sleep(30);
-  const names = () => app.meta().recs.slice().sort((a, b) => b.order - a.order).map(r => r.name);
-  assert.deepEqual(names(), ['التالت', 'التاني', 'الأول']);
+  const names = async () => (await app.metaSoon()).recs.slice().sort((a, b) => b.order - a.order).map(r => r.name);
+  assert.deepEqual(await names(), ['التالت', 'التاني', 'الأول']);
   app.w.document.querySelectorAll('#list .more')[2].click(); await sleep(20); // the last one ("الأول")
   app.w.document.querySelector('#o6').click(); await sleep(30);              // move up
-  assert.deepEqual(names(), ['التالت', 'الأول', 'التاني']);
+  assert.deepEqual(await names(), ['التالت', 'الأول', 'التاني']);
   app.w.document.querySelectorAll('#list .more')[0].click(); await sleep(20); // "التالت" is first
   app.w.document.querySelector('#o6').click(); await sleep(30);              // already first: nothing changes
   assert.ok(app.$('#toast').textContent.includes('أول تسجيل'));
-  assert.deepEqual(names(), ['التالت', 'الأول', 'التاني']);
+  assert.deepEqual(await names(), ['التالت', 'الأول', 'التاني']);
   app.w.close();
 });
 
@@ -284,7 +285,7 @@ test('an audio file from the device is imported into the chosen folder', async (
   Object.defineProperty(input, 'files', { value: [file], configurable: true });
   input.dispatchEvent(new app.w.Event('change'));
   await sleep(3400); // the duration probe waits up to 3 s in jsdom (no real media decoder)
-  const recs = app.meta().recs;
+  const recs = (await app.metaSoon()).recs;
   assert.equal(recs.length, 1);
   assert.equal(recs[0].name, 'محاضرة الصبح');
   assert.equal(recs[0].folderId, 'f1');
@@ -363,7 +364,7 @@ test('two recordings merge into one, in the chosen order, and markers move with 
   d.querySelector('#o8').click(); await sleep(20);
   [...d.querySelectorAll('#ml button')].find(b => b.textContent.includes('ملاحظات')).click(); await sleep(20);
   d.querySelector('#m2').click(); await sleep(50); // ملاحظات first, then اجتماع
-  const recs = app.meta().recs;
+  const recs = (await app.metaSoon()).recs;
   assert.equal(recs.length, 3, 'one recording fewer');
   assert.equal(recs.find(r => r.id === 'a1'), undefined);
   const merged = recs.find(r => r.id === 'a2');
@@ -383,7 +384,7 @@ test('deleting a folder moves its recordings to the parent and keeps its sub-fol
   app.$('#fvMore').click(); await sleep(20);
   d.querySelector('#o2').click(); await sleep(20);
   d.querySelector('#mo').click(); await sleep(50);
-  const m = app.meta();
+  const m = (await app.metaSoon());
   assert.deepEqual(m.folders.map(f => f.id).sort(), ['f2', 'f3']);
   assert.equal(m.folders.find(f => f.id === 'f3').parentId, null, 'sub-folder moved up to the top');
   assert.equal(m.recs.find(r => r.id === 'a1').folderId, 'f2');

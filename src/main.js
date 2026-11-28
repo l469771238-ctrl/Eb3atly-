@@ -63,7 +63,15 @@ function recToMeta(r) {
     parts: r.parts.map(p => ({ key: p.key, ext: p.ext, dur: p.dur, size: p.size })) // p.url is never saved
   };
 }
+// Saving is debounced: many changes in a row write the library once. It is written at once when the app goes to the background.
+let saveTimer = null;
 function persist() {
+  if (!ready) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flushSave, 250);
+}
+function flushSave() {
+  clearTimeout(saveTimer); saveTimer = null;
   if (!ready) return;
   const ok = saveMeta({
     folders: state.folders,
@@ -73,6 +81,8 @@ function persist() {
   });
   if (!ok) toast('مساحة التخزين ممتلئة. التغييرات الأخيرة ممكن ما تتحفظش');
 }
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave() });
+window.addEventListener('pagehide', flushSave);
 async function hydrate() {
   const meta = loadMeta();
   if (meta) {
@@ -620,13 +630,27 @@ $('#spSlider').oninput = e => setSpeed(e.target.value);
 function gDur() { return cur ? cur.dur : 0 }
 function gTime() { return cur ? (offs[pi] || 0) + (audio.currentTime || 0) : 0 }
 function computeOffs() { offs = []; let a = 0; for (const p of cur.parts) { offs.push(a); a += p.dur || 0 } }
+// Object URL of one part. The audio is read from storage only when it is needed.
+async function partUrl(r, i) {
+  const p = r.parts[i];
+  if (!p.url) {
+    const b = await getBlob(p.key);
+    if (!b) throw new Error('missing audio');
+    if (!p.url) p.url = URL.createObjectURL(b);
+  }
+  return p.url;
+}
 function loadPart(i, at, play) {
+  const r = cur; if (!r) return;
   pi = i;
-  audio.src = cur.parts[i].url;
-  audio.playbackRate = speedVal; // a new source resets the rate in some browsers
-  audio.preservesPitch = pitchOn;
-  pendingSeek = at || 0;
-  if (play) audio.play().catch(() => { });
+  partUrl(r, i).then(url => {
+    if (cur !== r || pi !== i) return; // the user moved on to another part or recording
+    audio.src = url;
+    audio.playbackRate = speedVal; // a new source resets the rate in some browsers
+    audio.preservesPitch = pitchOn;
+    pendingSeek = at || 0;
+    if (play) audio.play().catch(() => { });
+  }).catch(() => { if (cur === r) toast('ملف الصوت ده مش موجود') });
 }
 audio.onloadedmetadata = () => { if (pendingSeek != null) { try { audio.currentTime = pendingSeek } catch (e) { } pendingSeek = null } };
 function gSeek(t) {
@@ -684,23 +708,33 @@ function drawPeaks() {
 }
 async function openPlayer(id) {
   const r = findRec(id); if (!r) return;
-  let blobs = [];
-  try {
-    for (const p of r.parts) {
-      const b = await getBlob(p.key);
-      if (!b) { toast('ملف الصوت ده مش موجود'); return }
-      blobs.push(b);
-    }
-  } catch (e) { toast('ما قدرناش نفتح التسجيل'); return }
+  // Only the first part is read before playback starts; the others are read in the background.
+  let first = null;
+  try { first = await getBlob(r.parts[0].key) } catch (e) { toast('ما قدرناش نفتح التسجيل'); return }
+  if (!first) { toast('ملف الصوت ده مش موجود'); return }
   if (cur && cur !== r) revokeUrl(cur);
-  r.parts.forEach((p, i) => { if (!p.url) p.url = URL.createObjectURL(blobs[i]) });
+  if (!r.parts[0].url) r.parts[0].url = URL.createObjectURL(first);
   cur = r; state.playing = id; computeOffs();
   $('#pTitle').textContent = r.name; $('#pSub').textContent = folderName(r.folderId) + ' · ' + dateStr(r.date);
   $('#sheet').classList.add('open');
   loadPart(0, 0, true); setSpeed(speedVal);
   peaks = []; drawPeaks(); renderList(); renderMarks();
-  const p = await computePeaks(blobs, r.parts);
-  if (cur === r) { peaks = p; drawPeaks() } // another recording may have been opened meanwhile
+  loadRest(r, first);
+}
+// Reads the other parts and draws the waveform. Stops if another recording is opened in the meantime.
+async function loadRest(r, first) {
+  const blobs = [first];
+  try {
+    for (let i = 1; i < r.parts.length; i++) {
+      const b = await getBlob(r.parts[i].key);
+      if (cur !== r) return;
+      if (!b) return; // missing part: no waveform (playback will say so)
+      blobs.push(b);
+      if (!r.parts[i].url) r.parts[i].url = URL.createObjectURL(b);
+    }
+    const p = await computePeaks(blobs, r.parts);
+    if (cur === r) { peaks = p; drawPeaks() }
+  } catch (e) { /* playback still works without the waveform */ }
 }
 function revokeUrl(r) { r.parts.forEach(p => { if (p.url) { URL.revokeObjectURL(p.url); p.url = null } }) }
 function closePlayer() { audio.pause(); $('#sheet').classList.remove('open'); state.playing = null; cur = null; render() }
